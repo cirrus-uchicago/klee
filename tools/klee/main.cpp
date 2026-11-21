@@ -711,7 +711,7 @@ KleeHandler::processTestCase(const ExecutionState &state,
       }
     }
 
-    if (m_numGeneratedTests == MaxTests)
+    if (MaxTests && m_numGeneratedTests == MaxTests)
       m_interpreter->halt(HaltReason::MaxTests);
 
     if (WriteTestInfo) {
