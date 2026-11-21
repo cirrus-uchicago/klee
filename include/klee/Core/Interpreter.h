@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -31,6 +32,14 @@ class ExecutionState;
 class Interpreter;
 class TreeStreamWriter;
 
+enum class HaltReason {
+  MaxTime,
+  MaxInstructions,
+  MaxTests,
+  ExitOnError,
+  Interrupt
+};
+
 class InterpreterHandler {
 public:
   InterpreterHandler() {}
@@ -44,9 +53,9 @@ public:
   virtual void incPathsCompleted() = 0;
   virtual void incPathsExplored(std::uint32_t num = 1) = 0;
 
-  virtual void processTestCase(const ExecutionState &state,
-                               const char *err,
-                               const char *suffix) = 0;
+  virtual std::optional<unsigned> processTestCase(const ExecutionState &state,
+                                                  const char *err,
+                                                  const char *suffix) = 0;
 };
 
 class Interpreter {
@@ -154,7 +163,7 @@ public:
 
   /*** Runtime options ***/
 
-  virtual void setHaltExecution(bool value) = 0;
+  virtual void halt(HaltReason reason) = 0;
 
   virtual void setInhibitForking(bool value) = 0;
 

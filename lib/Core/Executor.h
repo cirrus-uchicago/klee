@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -90,6 +91,7 @@ class SpecialFunctionHandler;
 struct StackFrame;
 class StatsTracker;
 class TimingSolver;
+class TraceWriter;
 class TreeStreamWriter;
 class MergeHandler;
 class MergingSearcher;
@@ -97,7 +99,7 @@ template <class T> class ref;
 
 /// \todo Add a context object to keep track of data only live
 /// during an instruction step. Should contain addedStates,
-/// removedStates, and haltExecution, among others.
+/// removedStates, and haltReason, among others.
 
 class Executor : public Interpreter {
   friend class OwningSearcher;
@@ -195,6 +197,7 @@ private:
   std::unique_ptr<MemoryManager> memory;
   std::set<ExecutionState*, ExecutionStateIDCompare> states;
   StatsTracker *statsTracker;
+  std::unique_ptr<TraceWriter> traceWriter;
   TreeStreamWriter *pathWriter, *symPathWriter;
   SpecialFunctionHandler *specialFunctionHandler;
   TimerGroup timers;
@@ -257,7 +260,7 @@ private:
 
   /// Signals the executor to halt execution at the next instruction
   /// step.
-  bool haltExecution;  
+  std::optional<HaltReason> haltReason;
 
   /// Whether implied-value concretization is enabled. Currently
   /// false, it is buggy (it needs to validate its writes).
@@ -522,7 +525,11 @@ private:
 
   /// Remove state from queue and delete state. This function should only be
   /// used in the termination functions below.
-  void terminateState(ExecutionState &state, StateTerminationType reason);
+  void terminateState(ExecutionState &state, StateTerminationType reason,
+                      const std::string &message = "");
+
+  void writeTest(const ExecutionState &state, StateTerminationType reason,
+                 const char *message, const char *suffix);
 
   /// Call exit handler and terminate state normally
   /// (end of execution path)
@@ -675,7 +682,10 @@ public:
 
   /*** Runtime options ***/
 
-  void setHaltExecution(bool value) override { haltExecution = value; }
+  void halt(HaltReason reason) override {
+    if (!haltReason)
+      haltReason = reason;
+  }
 
   void setInhibitForking(bool value) override { inhibitForking = value; }
 

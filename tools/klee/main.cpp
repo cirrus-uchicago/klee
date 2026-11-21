@@ -63,6 +63,7 @@ DISABLE_WARNING_POP
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <optional>
 #include <sstream>
 
 using namespace llvm;
@@ -356,9 +357,9 @@ public:
 
   void setInterpreter(Interpreter *i);
 
-  void processTestCase(const ExecutionState  &state,
-                       const char *errorMessage,
-                       const char *errorSuffix);
+  std::optional<unsigned> processTestCase(const ExecutionState &state,
+                                          const char *errorMessage,
+                                          const char *errorSuffix);
   bool writeTestCaseKTest(
       const std::vector<std::pair<std::string, std::vector<unsigned char>>>
           &out,
@@ -607,10 +608,12 @@ void KleeHandler::writeTestCaseXML(
 }
 
 /* Outputs all files (.ktest, .kquery, .cov etc.) describing a test case */
-void KleeHandler::processTestCase(const ExecutionState &state,
-                                  const char *errorMessage,
-                                  const char *errorSuffix) {
+std::optional<unsigned>
+KleeHandler::processTestCase(const ExecutionState &state,
+                             const char *errorMessage,
+                             const char *errorSuffix) {
   unsigned test_id = ++m_numTotalTests;
+  std::optional<unsigned> generated;
   if (!WriteNone) {
     std::vector<std::pair<std::string, std::vector<unsigned char>>> assignments;
     bool success = m_interpreter->getSymbolicSolution(state, assignments);
@@ -654,6 +657,7 @@ void KleeHandler::processTestCase(const ExecutionState &state,
 
     if (atLeastOneGenerated) {
       ++m_numGeneratedTests;
+      generated = test_id;
     }
 
     if (errorMessage || WriteKQueries) {
@@ -708,7 +712,7 @@ void KleeHandler::processTestCase(const ExecutionState &state,
     }
 
     if (m_numGeneratedTests == MaxTests)
-      m_interpreter->setHaltExecution(true);
+      m_interpreter->halt(HaltReason::MaxTests);
 
     if (WriteTestInfo) {
       time::Span elapsed_time(time::getWallTime() - start_time);
@@ -722,6 +726,7 @@ void KleeHandler::processTestCase(const ExecutionState &state,
     m_interpreter->prepareForEarlyExit();
     klee_error("EXITING ON ERROR:\n%s\n", errorMessage);
   }
+  return generated;
 }
 
   // load a .path file
@@ -1089,7 +1094,7 @@ static bool interrupted = false;
 // Pulled out so it can be easily called from a debugger.
 extern "C"
 void halt_execution() {
-  theInterpreter->setHaltExecution(true);
+  theInterpreter->halt(HaltReason::Interrupt);
 }
 
 extern "C"

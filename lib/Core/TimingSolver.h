@@ -23,6 +23,7 @@
 namespace klee {
 class ConstraintSet;
 class Solver;
+class TraceWriter;
 
 /// TimingSolver - A simple class which wraps a solver and handles
 /// tracking the statistics that we care about.
@@ -30,6 +31,7 @@ class TimingSolver {
 public:
   std::unique_ptr<Solver> solver;
   bool simplifyExprs;
+  TraceWriter *trace = nullptr;
 
 public:
   /// TimingSolver - Construct a new timing solver.

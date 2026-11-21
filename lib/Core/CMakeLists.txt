@@ -26,6 +26,7 @@ add_library(kleeCore
   SpecialFunctionHandler.cpp
   StatsTracker.cpp
   TimingSolver.cpp
+  TraceWriter.cpp
   UserSearcher.cpp
   SearcherData.cpp
   SearcherGraph.cpp

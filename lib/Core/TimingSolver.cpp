@@ -10,6 +10,7 @@
 #include "TimingSolver.h"
 
 #include "ExecutionState.h"
+#include "TraceWriter.h"
 
 #include "klee/Config/Version.h"
 #include "klee/Statistics/Statistics.h"
@@ -41,7 +42,10 @@ bool TimingSolver::evaluate(const ConstraintSet &constraints, ref<Expr> expr,
 
   bool success = solver->evaluate(Query(constraints, expr), result);
 
-  metaData.queryCost += timer.delta();
+  const auto duration = timer.delta();
+  metaData.queryCost += duration;
+  if (trace)
+    trace->query("evaluate", duration, success, constraints, expr);
 
   return success;
 }
@@ -62,7 +66,10 @@ bool TimingSolver::mustBeTrue(const ConstraintSet &constraints, ref<Expr> expr,
 
   bool success = solver->mustBeTrue(Query(constraints, expr), result);
 
-  metaData.queryCost += timer.delta();
+  const auto duration = timer.delta();
+  metaData.queryCost += duration;
+  if (trace)
+    trace->query("mustBeTrue", duration, success, constraints, expr);
 
   return success;
 }
@@ -107,7 +114,10 @@ bool TimingSolver::getValue(const ConstraintSet &constraints, ref<Expr> expr,
 
   bool success = solver->getValue(Query(constraints, expr), result);
 
-  metaData.queryCost += timer.delta();
+  const auto duration = timer.delta();
+  metaData.queryCost += duration;
+  if (trace)
+    trace->query("getValue", duration, success, constraints, expr);
 
   return success;
 }
@@ -125,7 +135,11 @@ bool TimingSolver::getInitialValues(
   bool success = solver->getInitialValues(
       Query(constraints, ConstantExpr::alloc(0, Expr::Bool)), objects, result);
 
-  metaData.queryCost += timer.delta();
+  const auto duration = timer.delta();
+  metaData.queryCost += duration;
+  if (trace)
+    trace->query("getInitialValues", duration, success, constraints,
+                 ConstantExpr::alloc(0, Expr::Bool));
 
   return success;
 }
@@ -136,6 +150,9 @@ TimingSolver::getRange(const ConstraintSet &constraints, ref<Expr> expr,
   ++stats::queries;
   TimerStatIncrementer timer(stats::solverTime);
   auto result = solver->getRange(Query(constraints, expr));
-  metaData.queryCost += timer.delta();
+  const auto duration = timer.delta();
+  metaData.queryCost += duration;
+  if (trace)
+    trace->query("getRange", duration, true, constraints, expr);
   return result;
 }

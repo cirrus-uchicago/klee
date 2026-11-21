@@ -23,6 +23,7 @@
 #include "SpecialFunctionHandler.h"
 #include "StatsTracker.h"
 #include "TimingSolver.h"
+#include "TraceWriter.h"
 #include "UserSearcher.h"
 
 /// [Empc]: Include searcher-related headers
@@ -519,19 +520,18 @@ Executor::Executor(LLVMContext &ctx, const InterpreterOptions &opts,
       /* [Empc]: Initialize scheduling graph */ mpcICFG(nullptr),
       /* [Empc]: Initialize entry function */ mpcEntryFunction(nullptr),
       externalDispatcher(new ExternalDispatcher(ctx)), statsTracker(0),
-      pathWriter(0), symPathWriter(0), specialFunctionHandler(0), timers{time::Span(TimerInterval)},
-      replayKTest(0), replayPath(0), usingSeeds(0),
-      atMemoryLimit(false), inhibitForking(false), haltExecution(false),
+      pathWriter(0), symPathWriter(0), specialFunctionHandler(0),
+      timers{time::Span(TimerInterval)}, replayKTest(0), replayPath(0),
+      usingSeeds(0), atMemoryLimit(false), inhibitForking(false),
       ivcEnabled(false), debugLogBuffer(debugBufferString),
       /* [SGS]: */ sgsUsingFlag(false),
       /* [SGS]: */ subpathCounts(std::vector<subpathCount_ty>(4)) {
-
 
   const time::Span maxTime{MaxTime};
   if (maxTime) timers.add(
         std::make_unique<Timer>(maxTime, [&]{
         klee_message("HaltTimer invoked");
-        setHaltExecution(true);
+        halt(HaltReason::MaxTime);
       }));
 
   coreSolverTimeout = time::Span{MaxCoreSolverTime};
@@ -634,6 +634,16 @@ Executor::setModule(std::vector<std::unique_ptr<llvm::Module>> &modules,
       new StatsTracker(*this,
                        interpreterHandler->getOutputFilename("assembly.ll"),
                        userSearcherRequiresMD2U());
+  }
+
+  if (OutputTrace) {
+    if (!StatsTracker::useIStats())
+      klee_error("--output-trace requires --output-istats");
+    traceWriter = std::make_unique<TraceWriter>(
+        *kmodule, interpreterHandler->getOutputFilename("trace.db"));
+    solver->trace = traceWriter.get();
+    timers.add(std::make_unique<Timer>(time::seconds(1),
+                                       [this] { traceWriter->flush(); }));
   }
 
   // Initialize the context.
@@ -1162,6 +1172,8 @@ void Executor::branch(ExecutionState &state,
   } else {
     stats::forks += N-1;
     stats::incBranchStat(reason, N-1);
+    if (traceWriter)
+      traceWriter->fork(state, reason, N - 1);
 
     // [SGS]
     unsigned inst_id = UINT_MAX;
@@ -1426,6 +1438,8 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
     ExecutionState *falseState, *trueState = &current;
 
     ++stats::forks;
+    if (traceWriter)
+      traceWriter->fork(current, reason, 1);
 
     falseState = trueState->branch();
     addedStates.push_back(falseState);
@@ -1635,6 +1649,8 @@ ref<klee::ConstantExpr> Executor::toConstant(ExecutionState &state, ref<Expr> e,
         solver->getValue(state.constraints, e, cvalue, state.queryMetaData);
     assert(success && "FIXME: Unhandled solver failure");
   }
+  if (traceWriter)
+    traceWriter->concretization(state, reason);
 
   std::string str;
   llvm::raw_string_ostream os(str);
@@ -1675,6 +1691,8 @@ void Executor::executeGetValue(ExecutionState &state,
   std::map< ExecutionState*, std::vector<SeedInfo> >::iterator it = 
     seedMap.find(&state);
   if (it==seedMap.end() || isa<ConstantExpr>(e)) {
+    if (traceWriter && !isa<ConstantExpr>(e))
+      traceWriter->concretization(state, "klee_get_value");
     ref<ConstantExpr> value;
     e = optimizer.optimizeExpr(e, true);
     bool success =
@@ -1767,7 +1785,7 @@ void Executor::stepInstruction(ExecutionState &state) {
   ++state.pc;
 
   if (stats::instructions == MaxInstructions)
-    haltExecution = true;
+    halt(HaltReason::MaxInstructions);
 }
 
 static inline const llvm::fltSemantics *fpWidthToSemantics(unsigned width) {
@@ -4556,6 +4574,9 @@ bool Executor::checkMemoryUsage() {
 }
 
 void Executor::doDumpStates() {
+  if (traceWriter && haltReason)
+    traceWriter->halt(*haltReason);
+
   if (states.empty())
     return;
 
@@ -4591,7 +4612,7 @@ void Executor::run(ExecutionState &initialState) {
     time::Point lastTime, startTime = lastTime = time::getWallTime();
     ExecutionState *lastState = 0;
     while (!seedMap.empty()) {
-      if (haltExecution) {
+      if (haltReason) {
         doDumpStates();
         return;
       }
@@ -4654,7 +4675,7 @@ void Executor::run(ExecutionState &initialState) {
   searcher->update(0, newStates, std::vector<ExecutionState *>());
 
   // main interpreter loop
-  while (!states.empty() && !haltExecution) {
+  while (!states.empty() && !haltReason) {
     ExecutionState &state = searcher->selectState();
     KInstruction *ki = state.pc;
     stepInstruction(state);
@@ -4740,7 +4761,11 @@ std::string Executor::getAddressInfo(ExecutionState &state,
 }
 
 void Executor::terminateState(ExecutionState &state,
-                              StateTerminationType reason) {
+                              StateTerminationType reason,
+                              const std::string &message) {
+  if (traceWriter)
+    traceWriter->termination(state, reason, message);
+
   if (featureExtract)
     featureStates.erase(&state);
 
@@ -4786,12 +4811,23 @@ static std::string terminationTypeFileExtension(StateTerminationType type) {
   return ret;
 };
 
+void Executor::writeTest(const ExecutionState &state,
+                         StateTerminationType reason, const char *message,
+                         const char *suffix) {
+  // Test generation queries the solver, and queries are attributed to the
+  // statistics index, which still points at whatever instruction last ran
+  // when remaining states are dumped at the end of a run.
+  theStatisticManager->setIndex(state.prevPC->info->id);
+  const auto id = interpreterHandler->processTestCase(state, message, suffix);
+  if (traceWriter && id)
+    traceWriter->test(*id, state, reason);
+}
+
 void Executor::terminateStateOnExit(ExecutionState &state) {
   ++stats::terminationExit;
   if (shouldWriteTest(state) || (AlwaysOutputSeeds && seedMap.count(&state)))
-    interpreterHandler->processTestCase(
-        state, nullptr,
-        terminationTypeFileExtension(StateTerminationType::Exit).c_str());
+    writeTest(state, StateTerminationType::Exit, nullptr,
+              terminationTypeFileExtension(StateTerminationType::Exit).c_str());
 
   interpreterHandler->incPathsCompleted();
   terminateState(state, StateTerminationType::Exit);
@@ -4807,12 +4843,11 @@ void Executor::terminateStateEarly(ExecutionState &state, const Twine &message,
   if ((reason <= StateTerminationType::EARLY && shouldWriteTest(state) &&
        state.pendingConstraint.isNull()) ||
       (AlwaysOutputSeeds && seedMap.count(&state))) {
-    interpreterHandler->processTestCase(
-        state, (message + "\n").str().c_str(),
-        terminationTypeFileExtension(reason).c_str());
+    writeTest(state, reason, (message + "\n").str().c_str(),
+              terminationTypeFileExtension(reason).c_str());
   }
 
-  terminateState(state, reason);
+  terminateState(state, reason, message.str());
 }
 
 void Executor::terminateStateEarlyAlgorithm(ExecutionState &state,
@@ -4917,13 +4952,13 @@ void Executor::terminateStateOnError(ExecutionState &state,
     const std::string ext = terminationTypeFileExtension(terminationType);
     // use user provided suffix from klee_report_error()
     const char * file_suffix = suffix ? suffix : ext.c_str();
-    interpreterHandler->processTestCase(state, msg.str().c_str(), file_suffix);
+    writeTest(state, terminationType, msg.str().c_str(), file_suffix);
   }
 
-  terminateState(state, terminationType);
+  terminateState(state, terminationType, message);
 
   if (shouldExitOn(terminationType))
-    haltExecution = true;
+    halt(HaltReason::ExitOnError);
 }
 
 void Executor::terminateStateOnExecError(ExecutionState &state,
@@ -4959,7 +4994,7 @@ void Executor::terminateStateOnUserError(ExecutionState &state,
   if (writeErr) {
     terminateStateOnError(state, message, StateTerminationType::User, "");
   } else {
-    terminateState(state, StateTerminationType::User);
+    terminateState(state, StateTerminationType::User, message.str());
   }
 }
 
@@ -5103,6 +5138,9 @@ void Executor::callExternalFunction(ExecutionState &state, KInstruction *target,
     else
       klee_warning_once(callable->getValue(), "%s", os.str().c_str());
   }
+
+  if (traceWriter)
+    traceWriter->externalCall(state, callable->getName());
 
   bool success = externalDispatcher->executeCall(callable, target->inst, args);
   if (!success) {
@@ -6024,6 +6062,7 @@ void Executor::prepareForEarlyExit() {
     // Make sure stats get flushed out
     statsTracker->done();
   }
+  traceWriter.reset();
 }
 
 /// Returns the errno location in memory
