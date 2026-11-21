@@ -36,6 +36,17 @@ DISABLE_WARNING_POP
 
 using namespace klee;
 
+// DWARF names a file relative to its compilation directory unless the compiler
+// was given an absolute path, and files in different directories can share a
+// name.
+static std::string fullPath(llvm::StringRef directory, llvm::StringRef file) {
+  if (file.empty() || llvm::sys::path::is_absolute(file))
+    return file.str();
+  llvm::SmallString<128> path(directory);
+  llvm::sys::path::append(path, file);
+  return std::string(path);
+}
+
 class InstructionToLineAnnotator : public llvm::AssemblyAnnotationWriter {
 public:
   void emitInstructionAnnot(const llvm::Instruction *i,
@@ -119,9 +130,9 @@ public:
     auto dsub = Func.getSubprogram();
 
     if (dsub != nullptr) {
-      auto path = dsub->getFilename();
-      return std::make_unique<FunctionInfo>(FunctionInfo(
-          0, getInternedString(path.str()), dsub->getLine(), asmLine));
+      auto path = fullPath(dsub->getDirectory(), dsub->getFilename());
+      return std::make_unique<FunctionInfo>(
+          FunctionInfo(0, getInternedString(path), dsub->getLine(), asmLine));
     }
 
     // Fallback: Mark as unknown
@@ -138,7 +149,8 @@ public:
 
     // Check if a valid debug location is assigned to the instruction.
     if (dl.get() != nullptr) {
-      auto full_path = dl.get()->getFilename();
+      auto full_path =
+          fullPath(dl.get()->getDirectory(), dl.get()->getFilename());
       auto line = dl.getLine();
       auto column = dl.getCol();
 
@@ -152,7 +164,7 @@ public:
         }
       }
       return std::make_unique<InstructionInfo>(InstructionInfo(
-          0, getInternedString(full_path.str()), line, column, asmLine));
+          0, getInternedString(full_path), line, column, asmLine));
     }
 
     if (f != nullptr)
