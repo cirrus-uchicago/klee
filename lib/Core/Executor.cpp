@@ -10,6 +10,7 @@
 #include "Executor.h"
 
 #include "AddressSpace.h"
+#include "AssumeRegion.h"
 #include "Context.h"
 #include "CoreStats.h"
 #include "ExecutionState.h"
@@ -81,6 +82,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -98,6 +100,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <stack>
 #include <string>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -359,6 +362,20 @@ cl::opt<unsigned>
              cl::desc("Only fork this many times.  Set to -1 to disable (default=-1)"),
              cl::init(~0u),
              cl::cat(TerminationCat));
+
+cl::opt<unsigned> MaxAssumeForks(
+    "max-assume-forks",
+    cl::desc("Stop joining the states of a klee_assume condition once it has "
+             "forked this many times, and let them run like any other from "
+             "there on.  Set to 0 to disable (default=1024)"),
+    cl::init(1024), cl::cat(TerminationCat));
+
+cl::opt<bool>
+    SilentKleeAssume("silent-klee-assume", cl::init(false),
+                     cl::desc("Silently terminate paths with an infeasible "
+                              "condition given to klee_assume rather than "
+                              "emitting an error (default=false)"),
+                     cl::cat(TerminationCat));
 
 cl::opt<unsigned> MaxDepth(
     "max-depth",
@@ -1172,8 +1189,6 @@ void Executor::branch(ExecutionState &state,
   } else {
     stats::forks += N-1;
     stats::incBranchStat(reason, N-1);
-    if (traceWriter)
-      traceWriter->fork(state, reason, N - 1);
 
     // [SGS]
     unsigned inst_id = UINT_MAX;
@@ -1186,9 +1201,7 @@ void Executor::branch(ExecutionState &state,
     for (unsigned i=1; i<N; ++i) {
       ExecutionState *es = result[theRNG.getInt32() % i];
       ExecutionState *ns = es->branch();
-      addedStates.push_back(ns);
-      if (featureExtract)
-        featureStates.insert(ns);
+      introduceState(*ns, reason);
       result.push_back(ns);
       executionTree->attach(es->executionTreeNode, ns, es, reason);
 
@@ -1438,13 +1451,9 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
     ExecutionState *falseState, *trueState = &current;
 
     ++stats::forks;
-    if (traceWriter)
-      traceWriter->fork(current, reason, 1);
 
     falseState = trueState->branch();
-    addedStates.push_back(falseState);
-    if (featureExtract)
-      featureStates.insert(falseState);
+    introduceState(*falseState, reason);
 
     if (it != seedMap.end()) {
       std::vector<SeedInfo> seeds = it->second;
@@ -4403,16 +4412,223 @@ void Executor::updateStates(ExecutionState *current) {
     std::set<ExecutionState*>::iterator it2 = states.find(es);
     assert(it2!=states.end());
     states.erase(it2);
-    std::map<ExecutionState*, std::vector<SeedInfo> >::iterator it3 = 
-      seedMap.find(es);
-    if (it3 != seedMap.end())
-      seedMap.erase(it3);
-    if (featureExtract)
-      featureStates.erase(es);
-    executionTree->remove(es->executionTreeNode);
-    delete es;
+    destroyState(*es);
   }
   removedStates.clear();
+}
+
+void Executor::destroyState(ExecutionState &state) {
+  seedMap.erase(&state);
+  if (featureExtract)
+    featureStates.erase(&state);
+  executionTree->remove(state.executionTreeNode);
+  delete &state;
+}
+
+void Executor::introduceState(ExecutionState &state, BranchType reason) {
+  if (state.assumeRegion) {
+    state.assumeRegion->fork(state);
+    return;
+  }
+  if (traceWriter)
+    traceWriter->fork(state, reason, 1);
+  registerState(state);
+}
+
+void Executor::registerState(ExecutionState &state) {
+  addedStates.push_back(&state);
+  if (featureExtract)
+    featureStates.insert(&state);
+}
+
+void Executor::discardState(ExecutionState &state) {
+  executionTree->setTerminationType(state, StateTerminationType::Merge);
+  if (states.count(&state)) {
+    state.pc = state.prevPC;
+    removedStates.push_back(&state);
+  } else {
+    destroyState(state);
+  }
+}
+
+void Executor::step(ExecutionState &state) {
+  runInstruction(state);
+  if (assumeOpener)
+    runAssumeRegions();
+}
+
+void Executor::runInstruction(ExecutionState &state) {
+  KInstruction *ki = state.pc;
+  stepInstruction(state);
+
+  executeInstruction(state, ki);
+  timers.invoke();
+  if (::dumpStates) dumpStates();
+  if (::dumpExecutionTree)
+    dumpExecutionTree();
+}
+
+void Executor::openAssumeRegion(ExecutionState &state) {
+  // A call through a symbolic pointer runs in the states it has just forked,
+  // which are destroyed as soon as they end. A region's steps cannot have
+  // that happen to the state they run, so such a state evaluates the
+  // condition on its own.
+  if (!state.assumeRegion && !states.count(&state)) {
+    ++state.unjoinedAssumes;
+    return;
+  }
+  assumeOpener = &state;
+}
+
+void Executor::runAssumeRegions() {
+  // A join takes states whose constraints are all in place, which a searcher
+  // that leaves a fork's constraint pending would not give it.
+  llvm::SaveAndRestore eager(pendingMode, false);
+  // Regions nest as deep as the program opens them, which may be deeper than
+  // this stack could follow by calling itself.
+  std::stack<AssumeRegion> regions;
+  while (assumeOpener || !regions.empty()) {
+    if (ExecutionState *opener = std::exchange(assumeOpener, nullptr)) {
+      regions.emplace(*opener);
+      continue;
+    }
+
+    AssumeRegion &region = regions.top();
+    const bool runaway = MaxAssumeForks && region.forked > MaxAssumeForks &&
+                         !region.evaluating.empty();
+    if (runaway)
+      klee_warning_once(region.site,
+                        "%s:%u: klee_assume: condition forked more than %u "
+                        "times, its states are not joined",
+                        region.site->info->file.c_str(),
+                        region.site->info->line, MaxAssumeForks.getValue());
+    if (runaway || haltReason || region.evaluating.empty()) {
+      joinAssumeRegion(region);
+      regions.pop();
+      continue;
+    }
+
+    ExecutionState &state = *region.evaluating.back();
+    runInstruction(state);
+    // [CGS] reads these at the update after each step, as what that one step
+    // of the updated state did, and no update follows a step of a region.
+    newFullyCoveredBranch = newPartlyCoveredBranch = false;
+    newBranchNumFromStore = 0;
+    state.reachStore = state.reachBranch = false;
+  }
+}
+
+void Executor::joinAssumeRegion(AssumeRegion &region) {
+  AssumeRegion *parent = region.parent;
+  for (auto *members : {&region.evaluating, &region.holding, &region.refuted})
+    for (ExecutionState *state : *members)
+      state->assumeRegion = parent;
+  for (ExecutionState *state : region.evaluating)
+    ++state->unjoinedAssumes;
+
+  // The state the searcher knows is the oldest, so the rest merge into it.
+  std::sort(region.holding.begin(), region.holding.end(),
+            ExecutionStateIDCompare());
+  std::vector<ExecutionState *> joined, dropped;
+  for (ExecutionState *state : region.holding) {
+    auto into =
+        std::find_if(joined.begin(), joined.end(), [&](ExecutionState *target) {
+          return target->merge(*state);
+        });
+    if (into == joined.end()) {
+      joined.push_back(state);
+      continue;
+    }
+    // A seed of either state satisfies the constraints of the two as one.
+    if (auto seeded = seedMap.extract(state)) {
+      auto &seeds = seedMap[*into];
+      seeds.insert(seeds.end(), seeded.mapped().begin(), seeded.mapped().end());
+    }
+    dropped.push_back(state);
+  }
+
+  // A condition that every state has evaluated and none can hold in is
+  // infeasible, which the first state to be refuted reports.
+  ExecutionState *witness = nullptr;
+  if (joined.empty() && region.evaluating.empty() && !region.refuted.empty())
+    witness = region.refuted.front();
+  for (ExecutionState *state : region.refuted)
+    if (state != witness)
+      dropped.push_back(state);
+
+  for (ExecutionState *state : dropped)
+    discardState(*state);
+  for (ExecutionState *state : region.ended)
+    destroyState(*state);
+
+  std::vector<ExecutionState *> released = std::move(joined);
+  released.insert(released.end(), region.evaluating.begin(),
+                  region.evaluating.end());
+  const unsigned discarded = region.discarded + dropped.size();
+
+  if (parent) {
+    parent->forked += region.forked;
+    parent->discarded += discarded;
+    parent->evaluating.insert(parent->evaluating.end(), released.begin(),
+                              released.end());
+    if (witness)
+      parent->refuted.push_back(witness);
+    return;
+  }
+
+  // The trace has a path for each fork and one more, so the forks of a
+  // condition count for the states they added to the search.
+  if (traceWriter && region.forked > discarded)
+    traceWriter->fork(*region.site, BranchType::Conditional,
+                      region.forked - discarded);
+  for (ExecutionState *state : released)
+    if (!states.count(state))
+      registerState(*state);
+  if (witness) {
+    if (!states.count(witness))
+      registerState(*witness);
+    terminateStateOnInvalidAssume(*witness);
+  }
+}
+
+void Executor::closeAssumeRegion(ExecutionState &state, ref<Expr> condition) {
+  if (!executeAssume(state, condition))
+    return;
+  if (AssumeRegion *region = state.assumeRegion)
+    region->hold(state);
+  else if (state.unjoinedAssumes)
+    --state.unjoinedAssumes;
+}
+
+void Executor::terminateStateOnInvalidAssume(ExecutionState &state) {
+  terminateStateOnUserError(state, "invalid klee_assume call (provably false)",
+                            !SilentKleeAssume && !state.unjoinedAssumes);
+}
+
+bool Executor::executeAssume(ExecutionState &state, ref<Expr> condition) {
+  if (condition->getWidth() != Expr::Bool)
+    condition = NeExpr::create(condition,
+                               ConstantExpr::create(0, condition->getWidth()));
+
+  bool refuted;
+  solver->setTimeout(coreSolverTimeout);
+  bool success = solver->mustBeFalse(state.constraints, condition, refuted,
+                                     state.queryMetaData);
+  solver->setTimeout(time::Span());
+  if (!success) {
+    terminateStateOnSolverError(state, "Query timed out (klee_assume).");
+    return false;
+  }
+
+  if (!refuted) {
+    addConstraint(state, condition);
+    return true;
+  }
+  if (AssumeRegion *region = state.assumeRegion)
+    region->refute(state);
+  else
+    terminateStateOnInvalidAssume(state);
+  return false;
 }
 
 template <typename TypeIt>
@@ -4623,14 +4839,7 @@ void Executor::run(ExecutionState &initialState) {
         it = seedMap.begin();
       lastState = it->first;
       ExecutionState &state = *lastState;
-      KInstruction *ki = state.pc;
-      stepInstruction(state);
-
-      executeInstruction(state, ki);
-      timers.invoke();
-      if (::dumpStates) dumpStates();
-      if (::dumpExecutionTree)
-        dumpExecutionTree();
+      step(state);
       updateStates(&state);
 
       if ((stats::instructions % 1000) == 0) {
@@ -4677,14 +4886,7 @@ void Executor::run(ExecutionState &initialState) {
   // main interpreter loop
   while (!states.empty() && !haltReason) {
     ExecutionState &state = searcher->selectState();
-    KInstruction *ki = state.pc;
-    stepInstruction(state);
-
-    executeInstruction(state, ki);
-    timers.invoke();
-    if (::dumpStates) dumpStates();
-    if (::dumpExecutionTree)
-      dumpExecutionTree();
+    step(state);
 
     updateStates(&state);
 
@@ -4777,6 +4979,14 @@ void Executor::terminateState(ExecutionState &state,
   interpreterHandler->incPathsExplored();
   executionTree->setTerminationType(state, reason);
 
+  if (AssumeRegion *region = std::exchange(state.assumeRegion, nullptr)) {
+    if (!states.count(&state)) {
+      region->end(state);
+      return;
+    }
+    region->leave(state);
+  }
+
   std::vector<ExecutionState *>::iterator it =
       std::find(addedStates.begin(), addedStates.end(), &state);
   if (it==addedStates.end()) {
@@ -4785,13 +4995,8 @@ void Executor::terminateState(ExecutionState &state,
     removedStates.push_back(&state);
   } else {
     // never reached searcher, just delete immediately
-    std::map< ExecutionState*, std::vector<SeedInfo> >::iterator it3 = 
-      seedMap.find(&state);
-    if (it3 != seedMap.end())
-      seedMap.erase(it3);
     addedStates.erase(it);
-    executionTree->remove(state.executionTreeNode);
-    delete &state;
+    destroyState(state);
   }
 }
 

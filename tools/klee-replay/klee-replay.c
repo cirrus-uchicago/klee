@@ -454,6 +454,10 @@ unsigned klee_assume(uintptr_t x) {
   return 0;
 }
 
+void klee_open_assume(void) {}
+
+void klee_close_assume(uintptr_t x) { klee_assume(x); }
+
 unsigned klee_is_symbolic(uintptr_t x) {
   return 0;
 }

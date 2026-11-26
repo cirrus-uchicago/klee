@@ -160,6 +160,15 @@ extern "C" {
   /* Merge all paths of the state that went through klee_open_merge */
   void klee_close_merge(void);
 
+  /* Start a condition that klee_close_assume ends. A state runs the code
+     between the two without any other state running, and the states it
+     forks there are joined into one where they can be. */
+  void klee_open_assume(void);
+
+  /* Assume the condition, as klee_assume does, and end what
+     klee_open_assume started. */
+  void klee_close_assume(uintptr_t condition);
+
   /* Get errno value of the current state */
   int klee_get_errno(void);
 #ifdef __cplusplus

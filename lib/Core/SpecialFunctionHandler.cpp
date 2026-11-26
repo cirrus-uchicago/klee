@@ -51,13 +51,6 @@ cl::opt<bool>
                            "Note: option is expensive when creating lots of "
                            "tests (default=false)"),
                   cl::cat(TestGenCat));
-
-cl::opt<bool>
-    SilentKleeAssume("silent-klee-assume", cl::init(false),
-                     cl::desc("Silently terminate paths with an infeasible "
-                              "condition given to klee_assume rather than "
-                              "emitting an error (default=false)"),
-                     cl::cat(TerminationCat));
 } // namespace
 
 /// \todo Almost all of the demands in this file should be replaced
@@ -93,6 +86,8 @@ static constexpr std::array handlerInfo = {
   add("calloc", handleCalloc, true),
   add("free", handleFree, false),
   add("klee_assume", handleAssume, false),
+  add("klee_open_assume", handleOpenAssume, false),
+  add("klee_close_assume", handleCloseAssume, false),
   add("klee_check_memory_access", handleCheckMemoryAccess, false),
   add("klee_get_valuef", handleGetValue, true),
   add("klee_get_valued", handleGetValue, true),
@@ -324,6 +319,12 @@ void SpecialFunctionHandler::handleOpenMerge(ExecutionState &state,
     klee_warning_once(0, "klee_open_merge ignored, use '-use-merge'");
     return;
   }
+  // The merging searcher pauses a state by telling the base searcher to drop
+  // it, and no searcher has the states of a region.
+  if (state.assumeRegion) {
+    klee_warning_once(0, "klee_open_merge ignored in a klee_assume condition");
+    return;
+  }
 
   state.openMergeStack.push_back(
       ref<MergeHandler>(new MergeHandler(&executor, &state)));
@@ -337,6 +338,10 @@ void SpecialFunctionHandler::handleCloseMerge(ExecutionState &state,
     std::vector<ref<Expr> > &arguments) {
   if (!UseMerge) {
     klee_warning_once(0, "klee_close_merge ignored, use '-use-merge'");
+    return;
+  }
+  if (state.assumeRegion) {
+    klee_warning_once(0, "klee_close_merge ignored in a klee_assume condition");
     return;
   }
   Instruction *i = target->inst;
@@ -482,22 +487,23 @@ void SpecialFunctionHandler::handleAssume(ExecutionState &state,
                             KInstruction *target,
                             std::vector<ref<Expr> > &arguments) {
   assert(arguments.size()==1 && "invalid number of arguments to klee_assume");
-  
-  ref<Expr> e = arguments[0];
-  
-  if (e->getWidth() != Expr::Bool)
-    e = NeExpr::create(e, ConstantExpr::create(0, e->getWidth()));
-  
-  bool res;
-  bool success __attribute__((unused)) = executor.solver->mustBeFalse(
-      state.constraints, e, res, state.queryMetaData);
-  assert(success && "FIXME: Unhandled solver failure");
-  if (res) {
-    executor.terminateStateOnUserError(
-        state, "invalid klee_assume call (provably false)", !SilentKleeAssume);
-  } else {
-    executor.addConstraint(state, e);
-  }
+  executor.executeAssume(state, arguments[0]);
+}
+
+void SpecialFunctionHandler::handleOpenAssume(
+    ExecutionState &state, KInstruction *target,
+    std::vector<ref<Expr>> &arguments) {
+  assert(arguments.empty() &&
+         "invalid number of arguments to klee_open_assume");
+  executor.openAssumeRegion(state);
+}
+
+void SpecialFunctionHandler::handleCloseAssume(
+    ExecutionState &state, KInstruction *target,
+    std::vector<ref<Expr>> &arguments) {
+  assert(arguments.size() == 1 &&
+         "invalid number of arguments to klee_close_assume");
+  executor.closeAssumeRegion(state, arguments[0]);
 }
 
 void SpecialFunctionHandler::handleIsSymbolic(ExecutionState &state,

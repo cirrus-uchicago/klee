@@ -93,6 +93,7 @@ class StatsTracker;
 class TimingSolver;
 class TraceWriter;
 class TreeStreamWriter;
+class AssumeRegion;
 class MergeHandler;
 class MergingSearcher;
 template <class T> class ref;
@@ -340,6 +341,45 @@ private:
 
   void stepInstruction(ExecutionState &state);
   void updateStates(ExecutionState *current);
+
+  /// Runs one instruction of the state, and then each klee_assume condition
+  /// that the instruction opened, up to its join.
+  void step(ExecutionState &state);
+  void runInstruction(ExecutionState &state);
+
+  /// The state whose klee_open_assume the instruction under way ran. Its
+  /// region opens once the instruction is done with the state.
+  ExecutionState *assumeOpener = nullptr;
+
+  void openAssumeRegion(ExecutionState &state);
+  void closeAssumeRegion(ExecutionState &state, ref<Expr> condition);
+  void runAssumeRegions();
+  void joinAssumeRegion(AssumeRegion &region);
+
+  /// Returns whether the state goes on, constrained to the condition. A state
+  /// that the condition cannot hold in ends, unless it is in a region: an
+  /// assumption there is part of the region's condition, so the state leaves
+  /// the region as it would at the close.
+  bool executeAssume(ExecutionState &state, ref<Expr> condition);
+
+  /// Ends a state that an assumption cannot hold in and that no region is to
+  /// judge. It is an error unless the state is one of several to evaluate the
+  /// condition, which may hold in another.
+  void terminateStateOnInvalidAssume(ExecutionState &state);
+
+  /// Makes a forked state known to the region its condition belongs to, or
+  /// else to the searcher and the trace.
+  void introduceState(ExecutionState &state, BranchType reason);
+
+  /// Makes a state known to the searcher, at the next update.
+  void registerState(ExecutionState &state);
+
+  /// Removes a state that was no path of the program, so it leaves no test,
+  /// no termination and no count of a path. The execution tree has it as
+  /// merged, which is how a state ends there without being a path.
+  void discardState(ExecutionState &state);
+
+  void destroyState(ExecutionState &state);
   void transferToBasicBlock(llvm::BasicBlock *dst, 
 			    llvm::BasicBlock *src,
 			    ExecutionState &state);

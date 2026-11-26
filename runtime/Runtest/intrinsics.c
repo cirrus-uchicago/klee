@@ -177,3 +177,6 @@ void klee_set_forking(unsigned enable) {}
 
 void klee_open_merge() {}
 void klee_close_merge() {}
+
+void klee_open_assume() {}
+void klee_close_assume(uintptr_t x) { klee_assume(x); }

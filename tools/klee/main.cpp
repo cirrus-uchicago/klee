@@ -901,6 +901,8 @@ static const char *modelledExternals[] = {
   "klee_mark_global",
   "klee_open_merge",
   "klee_close_merge",
+  "klee_open_assume",
+  "klee_close_assume",
   "klee_prefer_cex",
   "klee_posix_prefer_cex",
   "klee_print_expr",

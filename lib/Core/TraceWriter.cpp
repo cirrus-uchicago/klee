@@ -303,7 +303,12 @@ void TraceWriter::query(const char *kind, time::Span duration, bool success,
 
 void TraceWriter::fork(const ExecutionState &state, BranchType kind,
                        unsigned count) {
-  forks[{siteOf(state), kind}] += count;
+  fork(*state.prevPC, kind, count);
+}
+
+void TraceWriter::fork(const KInstruction &site, BranchType kind,
+                       unsigned count) {
+  forks[{site.info->id, kind}] += count;
 }
 
 void TraceWriter::externalCall(const ExecutionState &state,

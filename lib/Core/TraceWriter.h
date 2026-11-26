@@ -52,6 +52,7 @@ public:
   void query(const char *kind, time::Span duration, bool success,
              const ConstraintSet &constraints, const ref<Expr> &expr);
   void fork(const ExecutionState &state, BranchType kind, unsigned count);
+  void fork(const KInstruction &site, BranchType kind, unsigned count);
   void externalCall(const ExecutionState &state, llvm::StringRef callee);
   void concretization(const ExecutionState &state, const std::string &reason);
   void termination(const ExecutionState &state, StateTerminationType reason,

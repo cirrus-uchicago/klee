@@ -42,6 +42,7 @@ typedef std::deque<std::pair<unsigned, unsigned>> subpath_ty;
 typedef std::map<subpath_ty, unsigned long> subpathCount_ty;
 
 class Array;
+class AssumeRegion;
 class CallPathNode;
 struct Cell;
 class ExecutionTreeNode;
@@ -245,6 +246,14 @@ public:
 
   /// @brief The objects handling the klee_open_merge calls this state ran through
   std::vector<ref<MergeHandler>> openMergeStack;
+
+  /// @brief The innermost klee_assume whose condition this state evaluates
+  AssumeRegion *assumeRegion = nullptr;
+
+  /// @brief How many klee_assume conditions this state evaluates on its own,
+  /// outside a region. A region that gives up takes those around it along, so
+  /// every region the state is in was opened inside these.
+  unsigned unjoinedAssumes = 0;
 
   /// @brief The numbers of times this state has run through Executor::stepInstruction
   std::uint64_t steppedInstructions = 0;
