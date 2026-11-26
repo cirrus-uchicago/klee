@@ -368,6 +368,13 @@ bool ExecutionState::merge(const ExecutionState &b) {
     m.addConstraint(constraint);
   m.addConstraint(OrExpr::create(inA, inB));
 
+  coveredNew |= b.coveredNew;
+  for (const auto &[file, lines] : b.coveredLines)
+    coveredLines[file].insert(lines.begin(), lines.end());
+  coveredSource.insert(b.coveredSource.begin(), b.coveredSource.end());
+  coveredInsts.insert(b.coveredInsts.begin(), b.coveredInsts.end());
+  coveredBlocks.insert(b.coveredBlocks.begin(), b.coveredBlocks.end());
+
   return true;
 }
 
