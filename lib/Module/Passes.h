@@ -24,6 +24,7 @@ DISABLE_WARNING_DEPRECATED_DECLARATIONS
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
 #include "llvm/Pass.h"
 DISABLE_WARNING_POP
 
@@ -186,6 +187,10 @@ public:
   FunctionAliasPass() : llvm::ModulePass(ID) {}
   bool runOnModule(llvm::Module &M) override;
 
+  /// Whether the pass is to replace the function, whose own code then never
+  /// runs.
+  static bool replaces(const llvm::Function &F);
+
 private:
   static const llvm::FunctionType *getFunctionType(const llvm::GlobalValue *gv);
   static bool checkType(const llvm::GlobalValue *match, const llvm::GlobalValue *replacement);
@@ -200,6 +205,15 @@ public:
   static char ID;
   OptNonePass() : llvm::ModulePass(ID) {}
   bool runOnModule(llvm::Module &M) override;
+};
+
+/// Rewrites the condition of each klee_assume, which is the code from a
+/// klee_open_assume to its klee_close_assume, so that evaluating it forks as
+/// little as it can: a branch becomes a value where both its ways can run,
+/// and an assumption where one of them can only end in a false condition.
+class FlattenAssumePass : public llvm::PassInfoMixin<FlattenAssumePass> {
+public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
 };
 } // namespace klee
 

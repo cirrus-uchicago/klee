@@ -39,6 +39,12 @@ using namespace klee;
 
 namespace {
 
+static cl::opt<bool> FlattenAssume(
+    "flatten-assume",
+    cl::desc("Rewrite the condition of a klee_assume so that evaluating it "
+             "forks as little as it can (default=true)"),
+    cl::init(true), cl::cat(klee::ModuleCat));
+
 static cl::opt<bool>
     DisableInline("disable-inlining",
                   cl::desc("Do not run the inliner pass (default=false)"),
@@ -198,6 +204,14 @@ void klee::optimiseAndPrepare(bool OptimiseKLEECall, bool Optimize,
                               std::string CtorEntryPoint,
                               llvm::ArrayRef<const char *> preservedFunctions,
                               llvm::Module *module) {
+  // The functions it makes of the conditions call KLEE's own, so OptNonePass
+  // has to find them there to keep the optimizer from them.
+  if (FlattenAssume) {
+    ModulePassManager MPM;
+    MPM.addPass(FlattenAssumePass());
+    runModulePassManager(*module, std::move(MPM));
+  }
+
   // Preserve all functions containing klee-related function calls from being
   // optimised around.
   if (!OptimiseKLEECall)

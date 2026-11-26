@@ -1,8 +1,13 @@
+// REQUIRES: geq-llvm-17.0
 // RUN: %clang -emit-llvm -g %O0opt -c -o %t.bc %s
 // RUN: rm -rf %t.klee-out
 // RUN: %klee --output-dir=%t.klee-out %t.bc 2>&1 | FileCheck %s
 // RUN: rm -rf %t.klee-out
+// RUN: %klee --output-dir=%t.klee-out --flatten-assume=false %t.bc 2>&1 | FileCheck %s
+// RUN: rm -rf %t.klee-out
 // RUN: %klee --output-dir=%t.klee-out --silent-klee-assume %t.bc 2>&1 | FileCheck --check-prefix=CHECK-SILENT %s
+// RUN: rm -rf %t.klee-out
+// RUN: %klee --output-dir=%t.klee-out --silent-klee-assume --flatten-assume=false %t.bc 2>&1 | FileCheck --check-prefix=CHECK-SILENT %s
 #include "klee/klee.h"
 
 #define klee_assume(e) (klee_open_assume(), klee_close_assume(!!(e)))

@@ -1,9 +1,10 @@
+// REQUIRES: geq-llvm-17.0
 // RUN: %clang -emit-llvm -g %O0opt -c -o %t.bc %s
 // RUN: rm -rf %t.klee-out
-// RUN: %klee --output-dir=%t.klee-out --exit-on-error %t.bc
+// RUN: %klee --output-dir=%t.klee-out --exit-on-error --flatten-assume=false %t.bc
 // RUN: test -f %t.klee-out/test000002.ktest
 // RUN: rm -rf %t.seeded
-// RUN: %klee --output-dir=%t.seeded --exit-on-error --seed-dir=%t.klee-out --only-replay-seeds %t.bc 2>&1 | FileCheck %s
+// RUN: %klee --output-dir=%t.seeded --exit-on-error --flatten-assume=false --seed-dir=%t.klee-out --only-replay-seeds %t.bc 2>&1 | FileCheck %s
 #include "klee/klee.h"
 
 #define klee_assume(e) (klee_open_assume(), klee_close_assume(!!(e)))

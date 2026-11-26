@@ -28,6 +28,7 @@ if ("${LLVM_VERSION_MAJOR}" LESS 17)
   )
 else ()
   LIST(APPEND KLEE_MODULE_COMPONENT_SRCS
+          FlattenAssume.cpp
           Instrument.cpp
           Optimize.cpp
   )

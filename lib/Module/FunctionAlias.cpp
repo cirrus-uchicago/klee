@@ -33,6 +33,16 @@ cl::list<std::string>
 
 namespace klee {
 
+bool FunctionAliasPass::replaces(const Function &F) {
+  return any_of(FunctionAlias, [&](const std::string &pair) {
+    std::string pattern = pair.substr(0, pair.rfind(':'));
+    SmallVector<StringRef, 8> matched;
+    return pattern == F.getName() ||
+           (Regex(pattern).match(F.getName(), &matched) &&
+            matched[0] == F.getName());
+  });
+}
+
 bool FunctionAliasPass::runOnModule(Module &M) {
   bool modified = false;
 
