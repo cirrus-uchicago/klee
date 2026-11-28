@@ -111,6 +111,7 @@ ExecutionState::ExecutionState(const ExecutionState& state):
     constraints(state.constraints),
     pathOS(state.pathOS),
     symPathOS(state.symPathOS),
+    pathBranch(state.pathBranch),
     coveredLines(state.coveredLines),
     symbolics(state.symbolics),
     cexPreferences(state.cexPreferences),

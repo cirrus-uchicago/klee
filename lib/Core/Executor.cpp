@@ -654,8 +654,9 @@ Executor::setModule(std::vector<std::unique_ptr<llvm::Module>> &modules,
   }
 
   if (OutputTrace) {
-    if (!StatsTracker::useIStats())
-      klee_error("--output-trace requires --output-istats");
+    if (!StatsTracker::useIStats() || !StatsTracker::useCallPaths())
+      klee_error("--output-trace requires --output-istats and "
+                 "--use-call-paths");
     traceWriter = std::make_unique<TraceWriter>(
         *kmodule, interpreterHandler->getOutputFilename("trace.db"));
     solver->trace = traceWriter.get();
@@ -1211,6 +1212,11 @@ void Executor::branch(ExecutionState &state,
     }
   }
 
+  if (traceWriter && N > 1)
+    for (unsigned i = 0; i < N; ++i)
+      if (result[i])
+        traceWriter->branch(*result[i], reason, i);
+
   // If necessary redistribute seeds to match conditions, killing
   // states if necessary due to OnlyReplaySeeds (inefficient but
   // simple).
@@ -1341,6 +1347,7 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
     terminateStateOnSolverError(current, "Query timed out (fork).");
     return StatePair(nullptr, nullptr);
   }
+  const bool traced = traceWriter && res == Solver::Unknown;
 
   if (!isSeeding) {
     if (replayPath && !isInternal) {
@@ -1418,6 +1425,8 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
   // the value it has been fixed at, we should take this as a nice
   // hint to just use the single constraint instead of all the binary
   // search ones. If that makes sense.
+  if (traced && res != Solver::Unknown)
+    traceWriter->branch(current, reason, res == Solver::True);
   if (res==Solver::True) {
     if (!isInternal) {
       if (pathWriter) {
@@ -1492,6 +1501,10 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
 
     executionTree->attach(current.executionTreeNode, falseState, trueState, reason);
     stats::incBranchStat(reason, 1);
+    if (traced) {
+      traceWriter->branch(*trueState, reason, 1);
+      traceWriter->branch(*falseState, reason, 0);
+    }
 
     if (pathWriter) {
       // Need to update the pathOS.id field of falseState, otherwise the same id
@@ -4579,7 +4592,7 @@ void Executor::joinAssumeRegion(AssumeRegion &region) {
   // The trace has a path for each fork and one more, so the forks of a
   // condition count for the states they added to the search.
   if (traceWriter && region.forked > discarded)
-    traceWriter->fork(*region.site, BranchType::Conditional,
+    traceWriter->fork(*region.site, region.call, BranchType::Conditional,
                       region.forked - discarded);
   for (ExecutionState *state : released)
     if (!states.count(state))

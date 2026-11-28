@@ -48,6 +48,7 @@ struct Cell;
 class ExecutionTreeNode;
 struct KFunction;
 struct KInstruction;
+struct PathBranch;
 class MemoryObject;
 struct InstructionInfo;
 
@@ -215,7 +216,7 @@ public:
   /// Statistics and information
 
   /// @brief Metadata utilized and collected by solvers for this state
-  mutable SolverQueryMetaData queryMetaData;
+  mutable SolverQueryMetaData queryMetaData{time::Span(), this};
 
   /// @brief History of complete path: represents branches taken to
   /// reach/create this state (both concrete and symbolic)
@@ -224,6 +225,10 @@ public:
   /// @brief History of symbolic path: represents symbolic branches
   /// taken to reach/create this state
   TreeOStream symPathOS;
+
+  /// @brief The last branch this state took of those it could have taken
+  /// another way, which only a run that writes the trace keeps
+  std::shared_ptr<PathBranch> pathBranch;
 
   /// @brief Set containing which lines in which files are covered by this state
   std::map<const std::string *, std::set<std::uint32_t>> coveredLines;

@@ -9,6 +9,7 @@
 
 #include "TraceWriter.h"
 
+#include "CallPathManager.h"
 #include "CoreStats.h"
 #include "ExecutionState.h"
 
@@ -21,8 +22,10 @@
 #include "klee/Support/ErrorHandling.h"
 #include "klee/Support/OptionCategories.h"
 
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <unordered_set>
@@ -34,8 +37,9 @@ cl::opt<bool> klee::OutputTrace(
     "output-trace", cl::init(false),
     cl::desc("Write trace.db, which records per instruction the forks, solver "
              "queries, external calls, concretizations and terminations of "
-             "the run, its slow queries, and the lines each test newly "
-             "covered (default=false)"),
+             "the run, the calls that led to its forks and to its slow "
+             "queries, the branches the states of those queries took, and the "
+             "lines each test newly covered (default=false)"),
     cl::cat(StatsCat));
 
 namespace {
@@ -56,8 +60,10 @@ CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
 CREATE TABLE site (
   id INTEGER PRIMARY KEY,
   function TEXT NOT NULL,
+  function_line INTEGER NOT NULL,
   file INTEGER NOT NULL REFERENCES file,
   line INTEGER NOT NULL,
+  column INTEGER NOT NULL,
   assembly_line INTEGER NOT NULL
 );
 CREATE TABLE query (
@@ -68,6 +74,18 @@ CREATE TABLE query (
   failures INTEGER NOT NULL,
   PRIMARY KEY (site, kind)
 );
+CREATE TABLE call (
+  id INTEGER PRIMARY KEY,
+  parent INTEGER REFERENCES call,
+  site INTEGER REFERENCES site
+);
+CREATE TABLE branch (
+  id INTEGER PRIMARY KEY,
+  parent INTEGER REFERENCES branch,
+  site INTEGER NOT NULL REFERENCES site,
+  kind TEXT NOT NULL,
+  taken INTEGER NOT NULL
+);
 CREATE TABLE slow_query (
   seconds REAL NOT NULL,
   site INTEGER NOT NULL REFERENCES site,
@@ -77,13 +95,16 @@ CREATE TABLE slow_query (
   constraints INTEGER NOT NULL,
   nodes INTEGER NOT NULL,
   arrays INTEGER NOT NULL,
-  text TEXT
+  text TEXT,
+  branch INTEGER REFERENCES branch,
+  call INTEGER REFERENCES call
 );
 CREATE TABLE fork (
   site INTEGER NOT NULL REFERENCES site,
   kind TEXT NOT NULL,
+  call INTEGER NOT NULL REFERENCES call,
   count INTEGER NOT NULL,
-  PRIMARY KEY (site, kind)
+  PRIMARY KEY (site, kind, call)
 );
 CREATE TABLE external_call (
   site INTEGER NOT NULL REFERENCES site,
@@ -191,11 +212,48 @@ void bindText(::sqlite3_stmt *statement, int index, llvm::StringRef text) {
   sqlite3_bind_text(statement, index, text.data(),
                     static_cast<int>(text.size()), SQLITE_TRANSIENT);
 }
+
+void bindRow(::sqlite3_stmt *statement, int index, std::int64_t row) {
+  if (row)
+    sqlite3_bind_int64(statement, index, row);
+  else
+    sqlite3_bind_null(statement, index);
+}
+
+// LLVM names a function it carves out of another by that one's name and a
+// suffix after a dot, as FlattenAssume's conditions are, and gives it a
+// subprogram of no line, so its sites go by the function its code was written
+// in. A function the linker renamed has a dot in its name too, and keeps its
+// line.
+const llvm::Function &writtenIn(const llvm::Function &function) {
+  const llvm::DISubprogram *subprogram = function.getSubprogram();
+  if (!subprogram || subprogram->getLine())
+    return function;
+  llvm::StringRef name = function.getName();
+  for (auto dot = name.rfind('.'); dot != llvm::StringRef::npos;
+       dot = name.rfind('.')) {
+    name = name.substr(0, dot);
+    const llvm::Function *whole = function.getParent()->getFunction(name);
+    if (whole && !whole->isDeclaration())
+      return *whole;
+  }
+  return function;
+}
 } // namespace
+
+PathBranch::~PathBranch() {
+  // A long path would overflow the stack if each branch destroyed its parent
+  // from its own destructor.
+  for (auto last = std::move(parent); last && last.use_count() == 1;) {
+    auto next = std::move(last->parent);
+    last = std::move(next);
+  }
+}
 
 TraceWriter::TraceWriter(const KModule &module, const std::string &path)
     : start(time::getWallTime()), slowQuery(TraceSlowQuery),
-      instructions(module.infos->getMaxID()), written(instructions.size()) {
+      infos(*module.infos), instructions(module.infos->getMaxID()),
+      written(instructions.size()) {
   for (const auto &kf : module.functions)
     for (unsigned i = 0; i < kf->numInstructions; ++i)
       instructions[kf->instructions[i]->info->id] = kf->instructions[i];
@@ -217,18 +275,20 @@ TraceWriter::TraceWriter(const KModule &module, const std::string &path)
           "value = excluded.value",
           &upsertRun);
   prepare(db, "INSERT INTO file VALUES (?, ?)", &insertFile);
-  prepare(db, "INSERT INTO site VALUES (?, ?, ?, ?, ?)", &insertSite);
+  prepare(db, "INSERT INTO site VALUES (?, ?, ?, ?, ?, ?, ?)", &insertSite);
   prepare(db,
           "INSERT INTO query VALUES (?, ?, ?, ?, ?) ON CONFLICT (site, kind) "
           "DO UPDATE SET count = count + excluded.count, microseconds = "
           "microseconds + excluded.microseconds, failures = failures + "
           "excluded.failures",
           &upsertQuery);
-  prepare(db, "INSERT INTO slow_query VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  prepare(db, "INSERT INTO branch VALUES (NULL, ?, ?, ?, ?)", &insertBranch);
+  prepare(db, "INSERT INTO call VALUES (NULL, ?, ?)", &insertCall);
+  prepare(db, "INSERT INTO slow_query VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           &insertSlowQuery);
   prepare(db,
-          "INSERT INTO fork VALUES (?, ?, ?) ON CONFLICT (site, kind) DO "
-          "UPDATE SET count = count + excluded.count",
+          "INSERT INTO fork VALUES (?, ?, ?, ?) ON CONFLICT (site, kind, call) "
+          "DO UPDATE SET count = count + excluded.count",
           &upsertFork);
   prepare(db,
           "INSERT INTO external_call VALUES (?, ?, ?) ON CONFLICT (site, "
@@ -253,8 +313,9 @@ TraceWriter::~TraceWriter() {
   step(commit);
   for (auto *statement :
        {begin, commit, upsertRun, insertFile, insertSite, upsertQuery,
-        insertSlowQuery, upsertFork, upsertExternalCall, upsertConcretization,
-        upsertTermination, insertTest, insertTestLine})
+        insertBranch, insertCall, insertSlowQuery, upsertFork,
+        upsertExternalCall, upsertConcretization, upsertTermination, insertTest,
+        insertTestLine})
     sqlite3_finalize(statement);
   // A reader cannot open a WAL database where it cannot create the shared
   // memory file, such as on a read-only mount, so a finished trace leaves WAL.
@@ -266,8 +327,8 @@ TraceWriter::~TraceWriter() {
 }
 
 void TraceWriter::query(const char *kind, time::Span duration, bool success,
-                        const ConstraintSet &constraints,
-                        const ref<Expr> &expr) {
+                        const ConstraintSet &constraints, const ref<Expr> &expr,
+                        const SolverQueryMetaData &metaData) {
   const unsigned id = theStatisticManager->getIndex();
   auto &count = queries[{id, kind}];
   ++count.count;
@@ -298,17 +359,30 @@ void TraceWriter::query(const char *kind, time::Span duration, bool success,
   } else {
     sqlite3_bind_null(insertSlowQuery, 9);
   }
+  const ExecutionState *state = metaData.state;
+  bindRow(insertSlowQuery, 10, state ? path(state->pathBranch.get()) : 0);
+  bindRow(insertSlowQuery, 11,
+          state && !state->stack.empty()
+              ? call(state->stack.back().callPathNode)
+              : 0);
   step(insertSlowQuery);
+}
+
+void TraceWriter::branch(ExecutionState &state, BranchType kind,
+                         unsigned taken) {
+  auto &last = state.pathBranch;
+  last =
+      std::make_shared<PathBranch>(std::move(last), siteOf(state), kind, taken);
 }
 
 void TraceWriter::fork(const ExecutionState &state, BranchType kind,
                        unsigned count) {
-  fork(*state.prevPC, kind, count);
+  fork(*state.prevPC, state.stack.back().callPathNode, kind, count);
 }
 
-void TraceWriter::fork(const KInstruction &site, BranchType kind,
-                       unsigned count) {
-  forks[{site.info->id, kind}] += count;
+void TraceWriter::fork(const KInstruction &site, const CallPathNode *node,
+                       BranchType kind, unsigned count) {
+  forks[{site.info->id, kind, call(node)}] += count;
 }
 
 void TraceWriter::externalCall(const ExecutionState &state,
@@ -376,12 +450,60 @@ void TraceWriter::site(unsigned id) {
     return;
   written[id] = true;
   const KInstruction *ki = instructions[id];
+  const llvm::Function &function = writtenIn(*ki->inst->getFunction());
   sqlite3_bind_int64(insertSite, 1, id);
-  bindText(insertSite, 2, ki->inst->getFunction()->getName());
-  sqlite3_bind_int64(insertSite, 3, file(ki->info->file));
-  sqlite3_bind_int64(insertSite, 4, ki->info->line);
-  sqlite3_bind_int64(insertSite, 5, ki->info->assemblyLine);
+  bindText(insertSite, 2, function.getName());
+  sqlite3_bind_int64(insertSite, 3, infos.getFunctionInfo(function).line);
+  sqlite3_bind_int64(insertSite, 4, file(ki->info->file));
+  sqlite3_bind_int64(insertSite, 5, ki->info->line);
+  sqlite3_bind_int64(insertSite, 6, ki->info->column);
+  sqlite3_bind_int64(insertSite, 7, ki->info->assemblyLine);
   step(insertSite);
+}
+
+std::int64_t TraceWriter::path(PathBranch *last) {
+  std::vector<PathBranch *> unwritten;
+  for (PathBranch *branch = last; branch && !branch->row;
+       branch = branch->parent.get())
+    unwritten.push_back(branch);
+  for (auto it = unwritten.rbegin(); it != unwritten.rend(); ++it) {
+    PathBranch &branch = **it;
+    site(branch.site);
+    bindRow(insertBranch, 1, branch.parent ? branch.parent->row : 0);
+    sqlite3_bind_int64(insertBranch, 2, branch.site);
+    bindText(insertBranch, 3, branchName(branch.kind));
+    sqlite3_bind_int64(insertBranch, 4, branch.taken);
+    step(insertBranch);
+    branch.row = sqlite3_last_insert_rowid(db);
+  }
+  return last ? last->row : 0;
+}
+
+std::int64_t TraceWriter::call(const CallPathNode *last) {
+  const auto row = [this](const CallPathNode *node) {
+    const auto written = calls.find(node);
+    return written == calls.end() ? 0 : written->second;
+  };
+  // The node above the function a run starts in is the manager's own, for no
+  // function.
+  std::vector<const CallPathNode *> unwritten;
+  for (const CallPathNode *node = last; node && node->function && !row(node);
+       node = node->parent)
+    unwritten.push_back(node);
+  for (auto it = unwritten.rbegin(); it != unwritten.rend(); ++it) {
+    const CallPathNode &node = **it;
+    bindRow(insertCall, 1, row(node.parent));
+    if (node.callSite) {
+      const unsigned id = infos.getInfo(*node.callSite).id;
+      site(id);
+      sqlite3_bind_int64(insertCall, 2, id);
+    } else {
+      sqlite3_bind_null(insertCall, 2);
+    }
+    step(insertCall);
+    calls[&node] = sqlite3_last_insert_rowid(db);
+  }
+  return row(last);
 }
 
 void TraceWriter::run(const char *key, const std::string &value) {
@@ -404,11 +526,12 @@ void TraceWriter::writeCounts() {
   queries.clear();
 
   for (const auto &[key, count] : forks) {
-    const auto &[id, kind] = key;
+    const auto &[id, kind, call] = key;
     site(id);
     sqlite3_bind_int64(upsertFork, 1, id);
     bindText(upsertFork, 2, branchName(kind));
-    sqlite3_bind_int64(upsertFork, 3, count);
+    sqlite3_bind_int64(upsertFork, 3, call);
+    sqlite3_bind_int64(upsertFork, 4, count);
     step(upsertFork);
   }
   forks.clear();

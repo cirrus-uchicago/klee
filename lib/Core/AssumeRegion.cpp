@@ -16,7 +16,8 @@
 using namespace klee;
 
 AssumeRegion::AssumeRegion(ExecutionState &opener)
-    : parent(opener.assumeRegion), site(opener.prevPC) {
+    : parent(opener.assumeRegion), site(opener.prevPC),
+      call(opener.stack.back().callPathNode) {
   if (parent)
     parent->leave(opener);
   opener.assumeRegion = this;

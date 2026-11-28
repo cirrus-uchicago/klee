@@ -142,6 +142,8 @@ bool StatsTracker::useIStats() {
   return OutputIStats;
 }
 
+bool StatsTracker::useCallPaths() { return UseCallPaths; }
+
 /// Check for special cases where we statically know an instruction is
 /// uncoverable. Currently the case is an unreachable instruction
 /// following a noreturn call; the instruction is really only there to

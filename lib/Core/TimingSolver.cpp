@@ -45,7 +45,7 @@ bool TimingSolver::evaluate(const ConstraintSet &constraints, ref<Expr> expr,
   const auto duration = timer.delta();
   metaData.queryCost += duration;
   if (trace)
-    trace->query("evaluate", duration, success, constraints, expr);
+    trace->query("evaluate", duration, success, constraints, expr, metaData);
 
   return success;
 }
@@ -69,7 +69,7 @@ bool TimingSolver::mustBeTrue(const ConstraintSet &constraints, ref<Expr> expr,
   const auto duration = timer.delta();
   metaData.queryCost += duration;
   if (trace)
-    trace->query("mustBeTrue", duration, success, constraints, expr);
+    trace->query("mustBeTrue", duration, success, constraints, expr, metaData);
 
   return success;
 }
@@ -117,7 +117,7 @@ bool TimingSolver::getValue(const ConstraintSet &constraints, ref<Expr> expr,
   const auto duration = timer.delta();
   metaData.queryCost += duration;
   if (trace)
-    trace->query("getValue", duration, success, constraints, expr);
+    trace->query("getValue", duration, success, constraints, expr, metaData);
 
   return success;
 }
@@ -139,7 +139,7 @@ bool TimingSolver::getInitialValues(
   metaData.queryCost += duration;
   if (trace)
     trace->query("getInitialValues", duration, success, constraints,
-                 ConstantExpr::alloc(0, Expr::Bool));
+                 ConstantExpr::alloc(0, Expr::Bool), metaData);
 
   return success;
 }
@@ -153,6 +153,6 @@ TimingSolver::getRange(const ConstraintSet &constraints, ref<Expr> expr,
   const auto duration = timer.delta();
   metaData.queryCost += duration;
   if (trace)
-    trace->query("getRange", duration, true, constraints, expr);
+    trace->query("getRange", duration, true, constraints, expr, metaData);
   return result;
 }

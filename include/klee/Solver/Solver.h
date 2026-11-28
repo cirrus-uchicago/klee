@@ -20,6 +20,7 @@
 
 namespace klee {
   class ConstraintSet;
+  class ExecutionState;
   class Expr;
   class SolverImpl;
 
@@ -29,6 +30,9 @@ namespace klee {
   struct SolverQueryMetaData {
     /// @brief Costs for all queries issued for this state
     time::Span queryCost;
+
+    /// @brief The state whose queries these are
+    const ExecutionState *state = nullptr;
   };
 
   struct Query {

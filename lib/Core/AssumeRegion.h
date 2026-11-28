@@ -13,6 +13,7 @@
 #include <vector>
 
 namespace klee {
+class CallPathNode;
 class ExecutionState;
 struct KInstruction;
 
@@ -33,6 +34,8 @@ public:
   AssumeRegion *const parent;
   /// The klee_open_assume call.
   const KInstruction *const site;
+  /// The calls that led to it.
+  const CallPathNode *const call;
 
   /// The states that have yet to reach the close. The last runs next.
   std::vector<ExecutionState *> evaluating;
